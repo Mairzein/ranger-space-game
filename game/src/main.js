@@ -1,156 +1,91 @@
-// FARLIGHT DRIFT — boot and the one loop: input is read every frame, the
-// world advances in fixed 1/60 s steps (several in a slow frame, none in a
-// fast one), and the renderer paints what is there. There is no title screen
-// blocking play: the game starts flying on frame one, with the ship already
-// drifting and the first planet in view.
-//
-// ?seed=N fixes the sector. ?shot=cover|scan|route|emberfall (with &seed=N)
-// stages that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, FIELD, SEED, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_ARTIFACT, EVENT_HIT, EVENT_LAND, EVENT_OVER, EVENT_SCAN } from './world.js';
-import { ACTION_LAND, ACTION_SCAN, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PLAY } from './render.js';
-import { stageShot } from './shots.js';
+// FARLIGHT DRIFT — boot + fixed-step loop. No title screen: the game
+// is already flying on frame one, HUD full from the first frame.
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : SEED;
+import { VIEW_W, VIEW_H } from './config.js';
+import { createWorld, stepWorld } from './world.js';
+import { createInput } from './input.js';
+import { drawGame, computeCamera } from './render.js';
+import { applyShot } from './shots.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed), seed);
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
 
-function readBest() {
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
+  canvas.width = VIEW_W;
+  canvas.height = VIEW_H;
+  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
+  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
+}
+fitCanvas();
+window.addEventListener('resize', fitCanvas);
+
+const params = new URLSearchParams(window.location.search);
+const shotName = params.get('shot');
+const seed = Number(params.get('seed') || '20261204');
+
+let world = createWorld(seed);
+const input = createInput(canvas);
+
+// Staged shot: ?shot=cover|scan|route|emberfall&seed=20261204 renders one
+// deterministic frame and flags readiness for the screenshot tool.
+// An unknown shot name falls back to the cover instead of a blank page.
+if (shotName) {
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+    applyShot(world, shotName);
+  } catch (err) {
+    console.error(`unknown shot "${shotName}", falling back to cover:`, err);
+    world = createWorld(seed);
+    applyShot(world, 'cover');
   }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, world.finalScore());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  // Screen point -> world point, for mouse aim and planet clicks. The canvas
-  // fills the window, so the view transform is recomputed from the window.
-  function getWorldPoint(clientX, clientY) {
-    const scale = Math.min(window.innerWidth / FIELD.width, window.innerHeight / FIELD.height);
-    const ox = (window.innerWidth - FIELD.width * scale) / 2;
-    const oy = (window.innerHeight - FIELD.height * scale) / 2;
-    const lx = (clientX - ox) / scale;
-    const ly = (clientY - oy) / scale;
-    const wx = lx + world.state.camera.x;
-    const wy = ly + world.state.camera.y;
-    const ship = world.state.ship;
-    let planetId = null;
-    let nearest = 1e9;
-    for (const planet of world.state.planets) {
-      if (planet.hidden && !world.state.artifacts.includes('sun-compass')) continue;
-      const d = Math.hypot(wx - planet.x, wy - planet.y);
-      if (d < planet.radius + 14 && d < nearest) {
-        nearest = d;
-        planetId = planet.id;
-      }
-    }
-    return { angle: Math.atan2(wy - ship.y, wx - ship.x), planetId };
-  }
-
-  const input = createInput(canvas, getWorldPoint);
-  let screen = SCREEN_PLAY;
-  let best = readBest();
-  let accumulator = 0;
+  const camera = computeCamera(world);
+  drawGame(ctx, world, camera);
+  window.__shotReady = true;
+} else {
+  const STEP = 1 / 60;
+  let acc = 0;
   let last = performance.now();
-
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Flying. Find Keeler Reach, scan it, land on a site.');
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    const final = world.finalScore();
-    if (final > best) {
-      best = final;
-      saveBest(best);
-    }
-    announce(world.state.over === 'win'
-      ? `Sector charted. Final score ${final}. Best ${best}.`
-      : `Game over. Final score ${final}. Best ${best}.`);
-  }
-
-  function step() {
-    const thrust = input.thrust();
-    const actions = input.takeActions();
-    const route = input.takeRoute();
-    const events = world.step(STEP, {
-      tx: thrust.tx,
-      ty: thrust.ty,
-      scan: Boolean(actions & ACTION_SCAN),
-      land: Boolean(actions & ACTION_LAND),
-      aim: input.aimAngle(),
-      route,
-    });
-    if (events & EVENT_SCAN) announce('Scan pulse sent.');
-    if (events & EVENT_LAND) announce(`Landed. Ore ${world.state.ore}. Artifacts ${world.state.artifacts.length}.`);
-    if (events & EVENT_ARTIFACT) announce(`Artifact found: ${world.state.artifacts[world.state.artifacts.length - 1]}.`);
-    if (events & EVENT_HIT) announce(world.state.ship.hull === 1 ? 'Hull hit. 1 hull left.' : `Hull hit. ${world.state.ship.hull} hull left.`);
-    if (events & EVENT_OVER) endGame();
-  }
+  let camera = computeCamera(world);
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    let dt = (now - last) / 1000;
     last = now;
-    if (screen === SCREEN_OVER) {
-      const actions = input.takeActions();
-      if (actions & (ACTION_LAND | ACTION_SCAN)) startGame();
-      accumulator = 0;
-    } else {
-      while (accumulator >= STEP) {
-        step();
-        accumulator -= STEP;
-        if (screen === SCREEN_OVER) break;
+    if (dt > 0.25) dt = 0.25; // tab-away clamp: no spiral of death
+    acc += dt;
+    while (acc >= STEP) {
+      const frameInput = input.read(camera, VIEW_W, VIEW_H);
+      // Left-click on a planet sets the route marker (hit-test here, where
+      // the planets live — input.js only records the click point).
+      if (frameInput.click) {
+        for (const p of world.sector.planets) {
+          if (p.hidden) continue;
+          if (Math.hypot(frameInput.click.x - p.x, frameInput.click.y - p.y) <= p.r + 24) {
+            frameInput.routePlanetId = p.id;
+            break;
+          }
+        }
       }
+      stepWorld(world, frameInput, STEP);
+      acc -= STEP;
     }
-    renderer.draw(world.state, screen, best, world.finalScore());
+    camera = computeCamera(world);
+    drawGame(ctx, world, camera);
   }
 
-  // Leaving the tab pauses the drain of nothing (there is no time drain), but
-  // a hidden tab's frames are dropped by MAX_FRAME anyway.
-  announce('Farlight Drift. Thrust with WASD, scan with Shift, land with E.');
+  // FLY AGAIN: click the end-screen button, or press Enter.
+  canvas.addEventListener('click', (e) => {
+    if (world.state === 'playing') return;
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX - rect.left) * (VIEW_W / rect.width);
+    const y = (e.clientY - rect.top) * (VIEW_H / rect.height);
+    if (x >= VIEW_W / 2 - 130 && x <= VIEW_W / 2 + 130 && y >= 440 && y <= 496) {
+      world = createWorld(seed);
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Enter' && world.state !== 'playing') world = createWorld(seed);
+  });
+
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();

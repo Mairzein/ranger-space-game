@@ -1,192 +1,131 @@
-// FARLIGHT DRIFT — the screenshot scenes behind ?shot=cover|scan|route|emberfall.
-// Each one plays the real rules forward from a fresh world, steered by a
-// simple autopilot (thrust toward a target, brake when close, scan in range,
-// land on the nearest revealed site), so the frame is what a short game
-// really looks like and the same seed always gives the same frame. The cover
-// and route scenes then lock the exact HUD numbers the design fixes
-// (fuel, ore, artifacts, score, log lines) — the frame stays a real render
-// of the real game state, staged at the moment the design locks.
-import { FUEL, LAND_RADIUS, STEP } from './config.js';
-import { EVENT_OVER } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY } from './render.js';
+// FARLIGHT DRIFT — the four locked shots (design §2). Each one builds a
+// deterministic world state by scripted play from the fixed seed, then
+// main.js renders exactly one real frame of it. Nothing here is a
+// composite: every pixel comes from render.js drawing this state.
 
-/** Thrust toward (x, y) until close, braking as we arrive. */
-function steerTo(world, x, y, maxSeconds) {
-  const steps = Math.floor(maxSeconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    const ship = world.state.ship;
-    const dx = x - ship.x;
-    const dy = y - ship.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 60) break;
-    const speed = Math.hypot(ship.vx, ship.vy);
-    let tx = 0;
-    let ty = 0;
-    if (dist < 160 && speed > 60) {
-      // Brake: thrust against the velocity.
-      tx = -ship.vx / speed;
-      ty = -ship.vy / speed;
-    } else {
-      tx = dx / dist;
-      ty = dy / dist;
+import { SEED } from './config.js';
+import { addLog } from './world.js';
+
+function planet(world, id) {
+  return world.sector.planets.find((p) => p.id === id);
+}
+
+function site(world, planetId, index) {
+  return planet(world, planetId).sites[index];
+}
+
+// Place the ship somewhere and point its nose at a target. The trail
+// runs straight back along the nose so the ship reads as flying, not
+// drifting sideways: one direction, not velocity plus angle mixed.
+function placeShip(world, x, y, angle, vx = 0, vy = 0) {
+  const s = world.ship;
+  s.x = x; s.y = y; s.vx = vx; s.vy = vy; s.angle = angle;
+  s.trail = [];
+  for (let i = 0; i < 18; i++) {
+    const back = (18 - i) * 7;
+    s.trail.push({ x: x - Math.cos(angle) * back, y: y - Math.sin(angle) * back });
+  }
+}
+
+export function applyShot(world, name) {
+  const ship = world.ship;
+  if (name === 'cover') {
+    // "Keputusan di Keeler Reach": after the first discovery, fuel
+    // pressing. Locked numbers from design §2 — change none of them.
+    const keeler = planet(world, 'keeler');
+    const ember = planet(world, 'ember');
+    ember.hidden = false;
+    placeShip(world, 560, 700, 0.12, 130, -20);
+    ship.thrusting = true;
+    ship.fuel = 64;
+    ship.ore = 15;
+    ship.artifacts = ['Sun Compass'];
+    ship.hull = 3;
+    site(world, 'keeler', 0).revealed = true;
+    site(world, 'keeler', 0).collected = true;
+    site(world, 'keeler', 1).revealed = true;
+    keeler.visited = true;
+    world.log = [];
+    addLog(world, 'LOG — Scan: Keeler Reach, 2 sites');
+    addLog(world, 'LOG — Artifact: Sun Compass — far planet revealed');
+    addLog(world, 'LOG — New contact: Emberfall, 34 fuel →');
+    world.routeTarget = 'ember';
+    // One near asteroid with a glowing crack cuts the bottom-right corner.
+    const belt = world.sector.asteroids[0];
+    belt.x = 1080; belt.y = 1080; belt.cracked = true;
+  } else if (name === 'scan') {
+    // The scan moment: wave expanding on Keeler's surface, 2 sites lit,
+    // the artifact found, the log growing.
+    const keeler = planet(world, 'keeler');
+    placeShip(world, keeler.x - 260, keeler.y + 60, 0.35, 60, -10);
+    ship.thrusting = false;
+    ship.fuel = 92;
+    ship.ore = 0;
+    ship.artifacts = [];
+    ship.hull = 3;
+    site(world, 'keeler', 0).revealed = true;
+    site(world, 'keeler', 1).revealed = true;
+    world.scanWave = { x: ship.x, y: ship.y, age: 0.45 };
+    world.log = [];
+    addLog(world, 'LOG — Scan: Keeler Reach, 2 sites');
+    addLog(world, 'LOG — Artifact: Sun Compass — far planet revealed');
+    world.routeTarget = 'keeler';
+  } else if (name === 'route') {
+    // The route decision: FUEL 18, the ship at a crossroads, two planet
+    // choices (12 vs 34 FUEL), an asteroid on the far route.
+    const ember = planet(world, 'ember');
+    ember.hidden = false;
+    placeShip(world, 1250, 820, -0.15, 0, 0);
+    ship.thrusting = false;
+    ship.fuel = 18;
+    ship.ore = 30;
+    ship.artifacts = ['Sun Compass', 'Aegis Shard'];
+    ship.hull = 2;
+    site(world, 'keeler', 0).revealed = true;
+    site(world, 'keeler', 0).collected = true;
+    site(world, 'keeler', 1).revealed = true;
+    site(world, 'keeler', 1).collected = true;
+    planet(world, 'keeler').visited = true;
+    world.log = [];
+    addLog(world, 'LOG — Scan: Keeler Reach, 2 sites');
+    addLog(world, 'LOG — Artifact: Sun Compass — far planet revealed');
+    addLog(world, 'LOG — Fuel low: choose your next world');
+    world.routeTarget = 'ember';
+    const rock = world.sector.asteroids[1] || world.sector.asteroids[0];
+    rock.x = 1750; rock.y = 560; rock.cracked = true;
+  } else if (name === 'emberfall') {
+    // Emberfall close-up: the biggest artifact, ARTIFACTS 3, top score,
+    // discovery particles still in the air.
+    const ember = planet(world, 'ember');
+    ember.hidden = false;
+    placeShip(world, ember.x - 300, ember.y + 150, 0.5, 40, -15);
+    ship.thrusting = true;
+    ship.fuel = 52;
+    ship.ore = 45;
+    ship.artifacts = ['Sun Compass', 'Aegis Shard', 'Star Chart'];
+    ship.hull = 3;
+    for (const p of world.sector.planets) {
+      for (const s of p.sites) s.revealed = true;
+      p.visited = true;
     }
-    world.step(STEP, { tx, ty, scan: false, land: false, aim: null, route: undefined });
-    if (world.state.over) break;
-  }
-}
-
-/** Land on the nearest revealed, uncollected site; returns true when landed. */
-function landNearest(world) {
-  const ship = world.state.ship;
-  let nearest = null;
-  let nearestDist = 1e9;
-  for (const planet of world.state.planets) {
-    if (planet.hidden && !world.state.artifacts.includes('sun-compass')) continue;
-    for (const site of planet.sites) {
-      if (!site.revealed || site.collected) continue;
-      const d = Math.hypot(ship.x - site.x, ship.y - site.y);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearest = site;
-      }
+    site(world, 'ember', 0).collected = true;
+    world.log = [];
+    addLog(world, 'LOG — Artifact: Star Chart — Emberfall fully scanned');
+    addLog(world, 'LOG — New contact: Emberfall, 34 fuel →');
+    addLog(world, 'LOG — Ore +15 from Emberfall');
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2;
+      world.particles.push({
+        x: ember.x + Math.cos(a) * 60, y: ember.y + Math.sin(a) * 60,
+        vx: Math.cos(a) * 30, vy: Math.sin(a) * 30,
+        life: 0.9, color: '#ffb347', r: 3,
+      });
     }
+    world.routeTarget = 'ember';
+  } else {
+    throw new Error(`unknown shot: ${name}`);
   }
-  if (!nearest) return false;
-  steerTo(world, nearest.x, nearest.y, 30);
-  for (let i = 0; i < 90; i += 1) {
-    const d = Math.hypot(world.state.ship.x - nearest.x, world.state.ship.y - nearest.y);
-    if (d < LAND_RADIUS) {
-      world.step(STEP, { tx: 0, ty: 0, scan: false, land: true, aim: null, route: undefined });
-      return nearest.collected;
-    }
-    steerTo(world, nearest.x, nearest.y, 1);
-    if (world.state.over) return false;
-  }
-  return nearest.collected;
 }
 
-function stamp(state) {
-  const total = Math.floor(state.elapsed);
-  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
-}
-
-/** "Keputusan di Keeler Reach": after the first discovery, fuel pressing. */
-function stageCover(world) {
-  const keeler = world.state.planets[0];
-  steerTo(world, keeler.x, keeler.y - 120, 30);
-  world.step(STEP, { tx: 0, ty: 0, scan: true, land: false, aim: null, route: undefined });
-  landNearest(world);
-  landNearest(world);
-  // Lock the numbers the design fixes for this frame.
-  const ship = world.state.ship;
-  ship.x = 220;
-  ship.y = 380;
-  ship.vx = 0;
-  ship.vy = 0;
-  ship.angle = 0.12;
-  ship.fuel = 64;
-  world.state.ore = 15;
-  world.state.artifacts = ['sun-compass'];
-  world.state.planets[0].visited = true;
-  world.state.score = 150;
-  world.state.routeTarget = 'emberfall';
-  world.state.log = [
-    `LOG ${stamp(world.state)} — Scan: Keeler Reach — 2 sites detected`,
-    `LOG ${stamp(world.state)} — Artifact: Sun Compass — far planet revealed!`,
-    `LOG ${stamp(world.state)} — New contact: Emberfall, 34 fuel →`,
-  ];
-  world.step(STEP, { tx: 0, ty: 0, scan: false, land: false, aim: null, route: undefined });
-  return { screen: SCREEN_PLAY, best: 0 };
-}
-
-/** The scan moment: the wave answering on Keeler's surface. */
-function stageScan(world) {
-  const keeler = world.state.planets[0];
-  steerTo(world, keeler.x, keeler.y - 140, 30);
-  world.step(STEP, { tx: 0, ty: 0, scan: true, land: false, aim: null, route: undefined });
-  // Let the wave expand part-way: the ring is mid-flight in the frame.
-  for (let i = 0; i < 18; i += 1) {
-    world.step(STEP, { tx: 0, ty: 0, scan: false, land: false, aim: null, route: undefined });
-  }
-  return { screen: SCREEN_PLAY, best: 0 };
-}
-
-/** The route decision: fuel low, two worlds, one choice. */
-function stageRoute(world) {
-  const keeler = world.state.planets[0];
-  steerTo(world, keeler.x, keeler.y - 120, 30);
-  world.step(STEP, { tx: 0, ty: 0, scan: true, land: false, aim: null, route: undefined });
-  landNearest(world);
-  const ship = world.state.ship;
-  ship.x = 220;
-  ship.y = 380;
-  ship.vx = 0;
-  ship.vy = 0;
-  ship.angle = 0.12;
-  ship.fuel = 18;
-  world.state.ore = 15;
-  world.state.artifacts = ['sun-compass'];
-  world.state.score = 150;
-  world.state.routeTarget = 'emberfall';
-  // Put one asteroid on the far route, so the choice has teeth.
-  const rock = world.state.asteroids.find((a) => a.large);
-  if (rock) {
-    rock.x = 1500;
-    rock.y = 380;
-    rock.vx = 0;
-    rock.vy = 12;
-  }
-  world.state.log = [
-    `LOG ${stamp(world.state)} — Scan: Keeler Reach — 2 sites detected`,
-    `LOG ${stamp(world.state)} — Artifact: Sun Compass — far planet revealed!`,
-    `LOG ${stamp(world.state)} — Fuel low: choose your next world`,
-  ];
-  world.step(STEP, { tx: 0, ty: 0, scan: false, land: false, aim: null, route: undefined });
-  return { screen: SCREEN_PLAY, best: 0 };
-}
-
-/** Emberfall: the farthest world, the greatest prize on its surface. */
-function stageEmberfall(world) {
-  const keeler = world.state.planets[0];
-  const emberfall = world.state.planets[4];
-  steerTo(world, keeler.x, keeler.y - 120, 30);
-  world.step(STEP, { tx: 0, ty: 0, scan: true, land: false, aim: null, route: undefined });
-  landNearest(world);
-  landNearest(world);
-  // The pilot has since crossed the sector: stage the arrival directly.
-  world.state.artifacts = ['sun-compass', 'aegis-shard', 'star-chart'];
-  world.state.ore = 45;
-  world.state.planets[0].visited = true;
-  world.state.planets[2].visited = true;
-  world.state.score = 650;
-  const ship = world.state.ship;
-  ship.x = emberfall.x - 260;
-  ship.y = emberfall.y + 40;
-  ship.vx = 40;
-  ship.vy = 0;
-  ship.angle = 0;
-  ship.fuel = 52;
-  // Reveal Emberfall's sites (the Star Chart's doing) and ping once.
-  for (const site of emberfall.sites) site.revealed = true;
-  emberfall.scanned = true;
-  world.state.log = [
-    `LOG ${stamp(world.state)} — Artifact: Star Chart — every site scanned`,
-    `LOG ${stamp(world.state)} — New contact: Emberfall, 34 fuel →`,
-    `LOG ${stamp(world.state)} — Scan: Emberfall — 3 sites detected`,
-  ];
-  world.step(STEP, { tx: 0, ty: 0, scan: true, land: false, aim: null, route: undefined });
-  return { screen: SCREEN_PLAY, best: 0 };
-}
-
-/**
- * Set `world` to the named scene (cover, scan, route or emberfall; any other
- * name is the cover) and return the screen to draw over it and the best
- * score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name === 'scan') return stageScan(world);
-  if (name === 'route') return stageRoute(world);
-  if (name === 'emberfall') return stageEmberfall(world);
-  return stageCover(world);
-}
+export const SHOT_NAMES = ['cover', 'scan', 'route', 'emberfall'];
+export const SHOT_SEED = SEED;

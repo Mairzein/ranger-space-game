@@ -1,87 +1,108 @@
-// FARLIGHT DRIFT — keyboard and pointer input. WASD / arrows give 8-way
-// thrust; SHIFT or right-click scans; E / Enter lands on a revealed site;
-// mouse aim turns the ship, clicking a planet marks it as the route target.
-// One-shot presses (scan, land) are queued as bit flags and taken once by
-// the loop, so a press between two frames is never lost or counted twice.
-export const ACTION_SCAN = 1;
-export const ACTION_LAND = 2;
+// FARLIGHT DRIFT — keyboard + mouse, nothing else. Edge-triggered
+// actions (scan, land) fire once per press: holding SHIFT must not
+// scan every frame and drain the tank.
 
-const UP = new Set(['ArrowUp', 'KeyW']);
-const DOWN = new Set(['ArrowDown', 'KeyS']);
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const SCAN = new Set(['ShiftLeft', 'ShiftRight']);
-const LAND = new Set(['KeyE', 'Enter']);
+// Keys that thrust, as screen-space directions (8-way).
+const THRUST_KEYS = {
+  KeyW: [0, -1], ArrowUp: [0, -1],
+  KeyS: [0, 1], ArrowDown: [0, 1],
+  KeyA: [-1, 0], ArrowLeft: [-1, 0],
+  KeyD: [1, 0], ArrowRight: [1, 0],
+};
 
-export function createInput(target, getWorldPoint) {
+export function createInput(canvas) {
   const held = new Set();
-  let actions = 0;
-  let aim = null;
-  let route = undefined;
-  let mouseSeen = false;
-
-  window.addEventListener('keydown', (event) => {
-    if (UP.has(event.code) || DOWN.has(event.code) || LEFT.has(event.code) || RIGHT.has(event.code)) {
-      held.add(event.code);
-    } else if (SCAN.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_SCAN;
-    } else if (LAND.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_LAND;
-    } else return;
-    event.preventDefault();
-  });
-  window.addEventListener('keyup', (event) => {
-    held.delete(event.code);
-  });
-  window.addEventListener('blur', () => {
-    held.clear();
-  });
-  // Right-click scans (and never opens the menu over the game).
-  target.addEventListener('contextmenu', (event) => {
-    event.preventDefault();
-    actions |= ACTION_SCAN;
-  });
-  target.addEventListener('pointermove', (event) => {
-    mouseSeen = true;
-    const rect = target.getBoundingClientRect();
-    const point = getWorldPoint(event.clientX - rect.left, event.clientY - rect.top);
-    if (point) aim = point.angle;
-  });
-  target.addEventListener('pointerdown', (event) => {
-    if (event.button === 2) return; // right-click is scan, handled above
-    const rect = target.getBoundingClientRect();
-    const point = getWorldPoint(event.clientX - rect.left, event.clientY - rect.top);
-    if (point && point.planetId) route = point.planetId;
-  });
-
-  return {
-    /** Thrust direction this frame: tx, ty each in -1..1. */
-    thrust() {
-      let tx = 0;
-      let ty = 0;
-      for (const code of held) {
-        if (UP.has(code)) ty -= 1;
-        if (DOWN.has(code)) ty += 1;
-        if (LEFT.has(code)) tx -= 1;
-        if (RIGHT.has(code)) tx += 1;
-      }
-      return { tx, ty };
-    },
-    /** The ship's aim angle from the mouse, or null when the mouse never moved. */
-    aimAngle() {
-      return mouseSeen ? aim : null;
-    },
-    /** A planet id clicked since the last call, or undefined when none. */
-    takeRoute() {
-      const taken = route;
-      route = undefined;
-      return taken;
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
+  const state = {
+    mouseX: 0, mouseY: 0, // screen coords; main.js converts to world coords
+    mouseDown: false,
+    scanQueued: false,   // set on keydown/click, consumed once by the step
+    landQueued: false,
+    routePlanetId: null, // set by main.js after hit-testing a planet click
+    clickX: 0, clickY: 0, clickQueued: false,
   };
+
+  function onKeyDown(e) {
+    if (THRUST_KEYS[e.code]) {
+      held.add(e.code);
+      e.preventDefault();
+    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      if (!e.repeat) state.scanQueued = true;
+      e.preventDefault();
+    } else if (e.code === 'KeyE' || e.code === 'Enter') {
+      if (!e.repeat) state.landQueued = true;
+      e.preventDefault();
+    }
+  }
+
+  function onKeyUp(e) {
+    held.delete(e.code);
+  }
+
+  function onMouseMove(e) {
+    const rect = canvas.getBoundingClientRect();
+    state.mouseX = e.clientX - rect.left;
+    state.mouseY = e.clientY - rect.top;
+  }
+
+  function onMouseDown(e) {
+    onMouseMove(e);
+    if (e.button === 2) {
+      state.scanQueued = true; // right-click scans
+    } else if (e.button === 0) {
+      state.clickX = state.mouseX;
+      state.clickY = state.mouseY;
+      state.clickQueued = true; // left-click: route marker (hit-tested in main)
+    }
+  }
+
+  function onContextMenu(e) {
+    e.preventDefault(); // right-click is a game action, not a menu
+  }
+
+  function onBlur() {
+    held.clear();
+  }
+
+  // Keys listen on the window, not the canvas: play must not stop
+  // because the canvas lost focus after a click.
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mousedown', onMouseDown);
+  canvas.addEventListener('contextmenu', onContextMenu);
+  window.addEventListener('blur', onBlur);
+  canvas.tabIndex = 0;
+  canvas.focus();
+
+  // Read the current frame's input. Edge flags are cleared on read so a
+  // press is consumed exactly once, even if the step runs twice.
+  state.read = function read(camera, viewW, viewH) {
+    let tx = 0;
+    let ty = 0;
+    for (const code of held) {
+      const dir = THRUST_KEYS[code];
+      if (dir) { tx += dir[0]; ty += dir[1]; }
+    }
+    const mag = Math.hypot(tx, ty);
+    if (mag > 1) { tx /= mag; ty /= mag; }
+    const out = {
+      thrustX: tx,
+      thrustY: ty,
+      scan: state.scanQueued,
+      land: state.landQueued,
+      mouseX: state.mouseX + camera.x,
+      mouseY: state.mouseY + camera.y,
+      routePlanetId: state.routePlanetId,
+      click: state.clickQueued
+        ? { x: state.clickX + camera.x, y: state.clickY + camera.y }
+        : null,
+    };
+    state.scanQueued = false;
+    state.landQueued = false;
+    state.clickQueued = false;
+    state.routePlanetId = null;
+    return out;
+  };
+
+  return state;
 }
