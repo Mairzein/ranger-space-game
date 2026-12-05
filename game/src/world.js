@@ -1,444 +1,328 @@
-// FARLIGHT DRIFT — the sector, the ship, and every rule. No DOM here:
-// this file runs in Node for logic tests and in the browser for play.
-// Determinism: everything random comes from the seeded rng in random.js.
-
+// FARLIGHT DRIFT E2 — the world: sector, flight, scan, landing, artifacts,
+// asteroids (with post-collision grace, Darul §1) and win/lose. Pure logic:
+// no DOM, no canvas, no Math.random — every run from the same seed is identical.
 import {
-  SEED, WORLD_W, WORLD_H, SHIP_RADIUS, THRUST_ACCEL, SHIP_DRAG,
-  SHIP_MAX_SPEED, FUEL_TANK, THRUST_DRAIN, SCAN_COST, SCAN_RADIUS,
-  FUEL_SITE_GAIN, ORE_SITE_GAIN, HULL_MAX, ASTEROID_MIN, ASTEROID_MAX,
-  ASTEROID_SPEED, SCORE_PER_PLANET, SCORE_PER_ARTIFACT, SCORE_PER_ORE,
-  SCORE_PER_FUEL, LAND_RANGE, COLLECT_TIME, SCAN_COOLDOWN,
-  PLANETS, SPAWN,
+  ASTEROID_COUNT, COLLISION_GRACE, FUEL_TANK, LAND_RANGE, PLANET_LAND_RANGE,
+  PLANETS, SCAN_COOLDOWN, SCAN_COST, SCAN_RADIUS, SECTOR_H, SECTOR_W, SEED,
+  SHIP_ACCEL, SHIP_DRAG, SHIP_MAX_SPEED, SHIP_R, THRUST_DRAIN, finalScore,
+  fuelCostFor, liveScore,
 } from './config.js';
-import { makeRng, range, intRange, shuffle } from './random.js';
+import { mulberry32, range, rangeInt } from './random.js';
 
-// What a site holds. Only three kinds — each one changes the next step.
-const ARTIFACTS = {
-  compass: { name: 'Sun Compass', effect: 'reveal-far' },
-  aegis: { name: 'Aegis Shard', effect: 'shield' },
-  chart: { name: 'Star Chart', effect: 'reveal-planet' },
-};
+export { finalScore, fuelCostFor, liveScore };
 
-// Fixed site plan per planet (seeded angles, fixed contents): the first
-// artifact is guaranteed on Keeler Reach so the 10-second hook lands.
-const SITE_PLAN = {
-  keeler: [['artifact', 'compass'], ['ore', null]],
-  voss: [['ore', null], ['fuel', null]],
-  anvil: [['ore', null], ['artifact', 'aegis']],
-  juno: [['fuel', null], ['ore', null]],
-  ember: [['artifact', 'chart'], ['ore', null], ['fuel', null]],
-};
-
-function dist(x1, y1, x2, y2) {
-  return Math.hypot(x2 - x1, y2 - y1);
+export function dist(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
 }
 
-// Distance from point (px,py) to segment (x1,y1)-(x2,y2): keeps asteroids
-// off the spawn -> first-planet lane the design guarantees clear.
-function distToSegment(px, py, x1, y1, x2, y2) {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len2 = dx * dx + dy * dy;
-  let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
-  t = Math.max(0, Math.min(1, t));
-  return dist(px, py, x1 + t * dx, y1 + t * dy);
-}
-
-export function createSector(seed) {
-  const rng = makeRng(seed);
-  const planets = PLANETS.map((p) => {
-    const plan = SITE_PLAN[p.id];
-    const baseAngle = range(rng, 0, Math.PI * 2);
-    const sites = plan.map(([kind, artifact], i) => {
-      const angle = baseAngle + (i * (Math.PI * 2)) / plan.length + range(rng, -0.3, 0.3);
-      return {
-        id: `${p.id}-s${i}`,
-        planetId: p.id,
-        kind,
-        artifact: artifact ? ARTIFACTS[artifact].name : null,
-        effect: artifact ? ARTIFACTS[artifact].effect : null,
-        angle,
-        x: p.x + Math.cos(angle) * (p.r + 16),
-        y: p.y + Math.sin(angle) * (p.r + 16),
-        revealed: false,
-        collected: false,
-      };
-    });
-    return { ...p, sites, visited: false };
-  });
-
-  // 6-9 slow asteroids, none on the spawn -> Keeler lane, none inside a planet.
-  const asteroidCount = intRange(rng, ASTEROID_MIN, ASTEROID_MAX);
-  const asteroids = [];
-  let guard = 0;
-  while (asteroids.length < asteroidCount && guard < 400) {
-    guard++;
-    const big = asteroids.length === 0; // exactly one big splitter
-    const r = big ? range(rng, 30, 38) : range(rng, 12, 18);
-    const x = range(rng, 120, WORLD_W - 120);
-    const y = range(rng, 120, WORLD_H - 120);
-    if (distToSegment(x, y, SPAWN.x, SPAWN.y, PLANETS[0].x, PLANETS[0].y) < 140) continue;
-    if (planets.some((p) => dist(x, y, p.x, p.y) < p.r + r + 70)) continue;
-    const a = range(rng, 0, Math.PI * 2);
-    const sp = range(rng, ASTEROID_SPEED * 0.6, ASTEROID_SPEED);
-    asteroids.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, r, big, spin: range(rng, -0.6, 0.6), angle: range(rng, 0, Math.PI * 2), cracked: false });
-  }
-
-  // Starfield: two parallax layers, seeded so every run matches.
-  const stars = [];
-  for (let i = 0; i < 240; i++) {
-    stars.push({ x: range(rng, 0, WORLD_W), y: range(rng, 0, WORLD_H), r: range(rng, 0.6, 1.9), layer: i % 2, tw: range(rng, 0, Math.PI * 2) });
-  }
-
-  return { seed, planets, asteroids, stars, rngState: null };
-}
-
-export function createShip() {
+function sitePos(planet, site) {
   return {
-    x: SPAWN.x, y: SPAWN.y, vx: 0, vy: 0, angle: 0,
-    fuel: FUEL_TANK, ore: 0, hull: HULL_MAX, artifacts: [],
-    shield: false, thrusting: false, trail: [],
-    docked: null, // { site, t } while the collect animation runs
+    x: planet.x + Math.cos(site.angle) * (planet.r - 18),
+    y: planet.y + Math.sin(site.angle) * (planet.r - 18),
   };
 }
 
 export function createWorld(seed = SEED) {
-  return {
-    sector: createSector(seed),
-    ship: createShip(),
-    state: 'playing', // 'playing' | 'won' | 'lost'
-    loseReason: null, // 'stranded' | 'hull'
-    time: 0,
-    log: [],
-    scanWave: null, // { x, y, age }
-    scanCooldown: 0, // seconds until the next scan may fire (holding SHIFT must not machine-gun scans)
-    routeTarget: null, // planet id the player clicked for a route marker
-    particles: [], // { x, y, vx, vy, life, color, r }
+  const rng = mulberry32(seed);
+  const planets = PLANETS.map((p) => ({
+    ...p,
+    sites: p.sites.map((s) => ({ ...s, ...sitePos(p, s), found: false, collected: false })),
+    scanned: false,
+  }));
+  // Stars: fixed by seed, drawn by render.js.
+  const stars = [];
+  for (let i = 0; i < 220; i++) {
+    stars.push({ x: rng() * SECTOR_W, y: rng() * SECTOR_H, r: 0.6 + rng() * 1.4, a: 0.25 + rng() * 0.45 });
+  }
+  // Asteroids: 1 large + 6 small, kept off the spawn->Keeler lane and off planet rims.
+  const asteroids = [];
+  const laneClear = (x, y) => {
+    const ax = 320, ay = 800, bx = 980, by = 760; // spawn -> Keeler lane
+    const t = Math.max(0, Math.min(1, ((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2)));
+    return dist(x, y, ax + t * (bx - ax), ay + t * (by - ay)) > 180;
   };
-}
-
-export function addLog(world, text) {
-  world.log.push(text);
-  if (world.log.length > 6) world.log.shift();
-}
-
-export function liveScore(world) {
-  return world.ship.artifacts.length * SCORE_PER_ARTIFACT;
-}
-
-export function finalScore(world) {
-  const visited = world.sector.planets.filter((p) => p.visited).length;
-  return (
-    visited * SCORE_PER_PLANET +
-    world.ship.artifacts.length * SCORE_PER_ARTIFACT +
-    world.ship.ore * SCORE_PER_ORE +
-    Math.max(0, Math.floor(world.ship.fuel)) * SCORE_PER_FUEL
-  );
-}
-
-export function revealedSiteCount(world) {
-  let n = 0;
-  for (const p of world.sector.planets) for (const s of p.sites) if (s.revealed) n++;
-  return n;
-}
-
-export function totalSiteCount(world) {
-  let n = 0;
-  for (const p of world.sector.planets) n += p.sites.length;
-  return n;
-}
-
-function planetById(world, id) {
-  return world.sector.planets.find((p) => p.id === id);
-}
-
-function burst(world, x, y, color, n) {
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * Math.PI * 2;
-    const sp = 40 + (i % 5) * 22;
-    world.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.9, color, r: 2 + (i % 3) });
-  }
-}
-
-function collectSite(world, site) {
-  const ship = world.ship;
-  const planet = planetById(world, site.planetId);
-  site.collected = true;
-  planet.visited = true;
-  if (site.kind === 'ore') {
-    ship.ore += ORE_SITE_GAIN;
-    addLog(world, `LOG — Ore +${ORE_SITE_GAIN} from ${planet.name}`);
-    burst(world, site.x, site.y, '#ffd94d', 10);
-  } else if (site.kind === 'fuel') {
-    ship.fuel = Math.min(FUEL_TANK, ship.fuel + FUEL_SITE_GAIN);
-    addLog(world, `LOG — Fuel +${FUEL_SITE_GAIN} from ${planet.name}`);
-    burst(world, site.x, site.y, '#5ee08a', 10);
-  } else if (site.kind === 'artifact') {
-    ship.artifacts.push(site.artifact);
-    if (site.effect === 'reveal-far') {
-      const ember = planetById(world, 'ember');
-      ember.hidden = false;
-      addLog(world, `LOG — Artifact: ${site.artifact} — far planet revealed`);
-      addLog(world, `LOG — New contact: Emberfall, 34 fuel →`);
-    } else if (site.effect === 'shield') {
-      ship.shield = true;
-      addLog(world, `LOG — Artifact: ${site.artifact} — shield ready`);
-    } else if (site.effect === 'reveal-planet') {
-      for (const s of planet.sites) s.revealed = true;
-      addLog(world, `LOG — Artifact: ${site.artifact} — ${planet.name} fully scanned`);
-    }
-    burst(world, site.x, site.y, '#ffb347', 16);
-  }
-}
-
-function doScan(world) {
-  const ship = world.ship;
-  if (world.scanCooldown > 0) return; // still cooling down: no fuel spent, no log spam
-  if (ship.fuel < SCAN_COST) {
-    addLog(world, 'LOG — Scan failed: not enough fuel');
-    return;
-  }
-  ship.fuel -= SCAN_COST;
-  world.scanCooldown = SCAN_COOLDOWN;
-  world.scanWave = { x: ship.x, y: ship.y, age: 0 };
-  let found = 0;
-  let nearest = null;
-  let nearestD = Infinity;
-  for (const p of world.sector.planets) {
-    if (p.hidden) continue;
-    const d = dist(ship.x, ship.y, p.x, p.y);
-    if (d < nearestD) { nearestD = d; nearest = p; }
-    for (const s of p.sites) {
-      if (!s.revealed && dist(ship.x, ship.y, s.x, s.y) <= SCAN_RADIUS) {
-        s.revealed = true;
-        found++;
-      }
-    }
-  }
-  if (found > 0 && nearest) {
-    addLog(world, `LOG — Scan: ${nearest.name}, ${found} site${found > 1 ? 's' : ''} detected`);
-  } else {
-    addLog(world, 'LOG — Scan: nothing in range');
-  }
-}
-
-function nearestCollectableSite(world) {
-  const ship = world.ship;
-  let best = null;
-  let bestD = Infinity;
-  for (const p of world.sector.planets) {
-    if (p.hidden) continue;
-    for (const s of p.sites) {
-      if (!s.revealed || s.collected) continue;
-      const d = dist(ship.x, ship.y, s.x, s.y);
-      if (d < bestD) { bestD = d; best = s; }
-    }
-  }
-  return bestD <= LAND_RANGE ? best : null;
-}
-
-function splitAsteroid(world, a) {
-  // One large asteroid splits into 3 small ones (design §3.4).
-  for (let i = 0; i < 3; i++) {
-    const ang = (i / 3) * Math.PI * 2 + a.angle;
-    world.sector.asteroids.push({
-      x: a.x + Math.cos(ang) * 24, y: a.y + Math.sin(ang) * 24,
-      vx: Math.cos(ang) * 34, vy: Math.sin(ang) * 34,
-      r: a.r / 2.2, big: false, spin: a.spin * 1.5, angle: ang, cracked: false,
+  let guard = 0;
+  while (asteroids.length < ASTEROID_COUNT && guard++ < 500) {
+    const x = 300 + rng() * (SECTOR_W - 600);
+    const y = 200 + rng() * (SECTOR_H - 400);
+    if (!laneClear(x, y)) continue;
+    if (planets.some((p) => dist(x, y, p.x, p.y) < p.r + 90)) continue;
+    const large = asteroids.length === 0;
+    const a = range(rng, 0, Math.PI * 2);
+    const sp = large ? 10 : range(rng, 12, 30);
+    asteroids.push({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      r: large ? 46 : range(rng, 18, 26), large, rot: range(rng, 0, Math.PI * 2),
+      vr: range(rng, -0.4, 0.4), sides: rangeInt(rng, 6, 8),
     });
   }
+  return {
+    seed, time: 0,
+    ship: { x: 320, y: 800, vx: 0, vy: 0, angle: 0, thrusting: false },
+    fuel: FUEL_TANK, ore: 0, artifacts: [], hull: 3, aegis: false,
+    visited: new Set(), planets, asteroids, stars,
+    log: ['Ship away — find Keeler Reach.'],
+    status: 'playing', reason: '',
+    scanCooldownUntil: 0, scanWave: null, particles: [],
+    invulnUntil: 0, trail: [],
+  };
 }
 
-function collideAsteroids(world) {
-  const ship = world.ship;
-  const keep = [];
-  for (const a of world.sector.asteroids) {
-    const d = dist(ship.x, ship.y, a.x, a.y);
-    if (d < a.r + SHIP_RADIUS && world.state === 'playing' && !ship.docked) {
-      // Bounce: push the ship out and reflect its velocity off the rock.
-      const nx = (ship.x - a.x) / (d || 1);
-      const ny = (ship.y - a.y) / (d || 1);
-      ship.x = a.x + nx * (a.r + SHIP_RADIUS + 2);
-      ship.y = a.y + ny * (a.r + SHIP_RADIUS + 2);
-      const dot = ship.vx * nx + ship.vy * ny;
-      if (dot < 0) { ship.vx -= 2 * dot * nx; ship.vy -= 2 * dot * ny; }
-      ship.vx *= 0.55;
-      ship.vy *= 0.55;
-      if (ship.shield) {
-        ship.shield = false;
-        addLog(world, 'LOG — Aegis Shard absorbed the impact');
-        burst(world, ship.x, ship.y, '#7fd4ff', 12);
+export function nearestPlanet(state, x, y) {
+  let best = null; let bd = Infinity;
+  for (const p of state.planets) {
+    if (p.hidden) continue;
+    const d = dist(x, y, p.x, p.y);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return { planet: best, d: bd };
+}
+
+function addLog(state, msg) {
+  state.log.push(msg);
+  if (state.log.length > 6) state.log.shift();
+}
+
+function burst(state, x, y, color, n = 14) {
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    state.particles.push({ x, y, vx: Math.cos(a) * (40 + (i % 5) * 18), vy: Math.sin(a) * (40 + (i % 5) * 18), life: 0.7, color });
+  }
+}
+
+export function scanWorld(state) {
+  if (state.status !== 'playing') return 'idle';
+  if (state.time < state.scanCooldownUntil) return 'cooldown';
+  const { planet, d } = nearestPlanet(state, state.ship.x, state.ship.y);
+  if (!planet || d > planet.r + SCAN_RADIUS) {
+    addLog(state, 'Scan: no planet in range.');
+    return 'empty';
+  }
+  if (state.fuel < SCAN_COST) return 'no-fuel';
+  state.fuel -= SCAN_COST;
+  state.scanCooldownUntil = state.time + SCAN_COOLDOWN;
+  state.scanWave = { x: planet.x, y: planet.y, t: 0 };
+  const hidden = planet.sites.filter((s) => !s.found);
+  for (const s of hidden) s.found = true;
+  if (hidden.length === 0) {
+    addLog(state, `Scan: ${planet.name} — already charted.`);
+    return 'done';
+  }
+  if (hidden.every((s) => s.kind !== 'artifact')) {
+    addLog(state, `Scan: ${planet.name} — ${hidden.length} site${hidden.length > 1 ? 's' : ''} found.`);
+  } else {
+    addLog(state, `Scan: ${planet.name} — ${hidden.length} sites, artifact signal!`);
+  }
+  if (hidden.length > 0 && planet.sites.every((s) => s.found)) planet.scanned = true;
+  checkWin(state);
+  return 'ok';
+}
+
+export function landWorld(state) {
+  if (state.status !== 'playing') return 'idle';
+  const ship = state.ship;
+  for (const p of state.planets) {
+    if (p.hidden) continue;
+    if (dist(ship.x, ship.y, p.x, p.y) > p.r + PLANET_LAND_RANGE) continue;
+    for (const s of p.sites) {
+      if (!s.found || s.collected) continue;
+      if (dist(ship.x, ship.y, s.x, s.y) > LAND_RANGE) continue;
+      s.collected = true;
+      state.visited.add(p.id);
+      ship.vx *= 0.2; ship.vy *= 0.2;
+      burst(state, s.x, s.y, '#FFD23F');
+      if (s.kind === 'ore') {
+        state.ore += 15;
+        addLog(state, `Landed ${p.name} — ORE +15.`);
+      } else if (s.kind === 'fuel') {
+        state.fuel = Math.min(FUEL_TANK, state.fuel + 30);
+        addLog(state, `Landed ${p.name} — FUEL +30.`);
+      } else if (s.kind === 'artifact') {
+        state.artifacts.push(s.artifact);
+        if (s.artifact === 'sun-compass') {
+          const ember = state.planets.find((q) => q.id === 'emberfall');
+          if (ember) ember.hidden = false;
+          addLog(state, 'Sun Compass — far planet revealed!');
+        } else if (s.artifact === 'aegis-shard') {
+          state.aegis = true;
+          addLog(state, 'Aegis Shard — shield vs 1 hit.');
+        } else if (s.artifact === 'star-chart') {
+          for (const q of p.sites) q.found = true;
+          p.scanned = true;
+          addLog(state, 'Star Chart — all sites revealed.');
+        } else if (s.artifact === 'fuel-cell') {
+          state.fuel = Math.min(FUEL_TANK, state.fuel + 30);
+          addLog(state, 'Artifact: Fuel Cell — FUEL +30.');
+        } else {
+          addLog(state, 'Grand Relic — the sector remembers.');
+        }
+      }
+      if (p.sites.every((q) => q.found)) p.scanned = true;
+      checkWin(state);
+      return 'ok';
+    }
+  }
+  return 'none';
+}
+
+function checkWin(state) {
+  if (state.status !== 'playing') return;
+  if (state.planets.every((p) => p.scanned)) {
+    state.status = 'won';
+    state.reason = 'SECTOR CHARTED';
+    addLog(state, `SECTOR CHARTED — final score ${finalScore(state)}.`);
+  }
+}
+
+function collideAsteroids(state) {
+  const ship = state.ship;
+  for (let i = state.asteroids.length - 1; i >= 0; i--) {
+    const a = state.asteroids[i];
+    if (dist(ship.x, ship.y, a.x, a.y) < SHIP_R + a.r - 4) {
+      // Grace: one hit per second at most — chain-death (Darul §1) is gone.
+      if (state.time < state.invulnUntil) continue;
+      if (state.aegis) {
+        state.aegis = false;
+        state.artifacts = state.artifacts.filter((x) => x !== 'aegis-shard');
+        addLog(state, 'Aegis Shard absorbed the impact.');
       } else {
-        ship.hull -= 1;
-        addLog(world, `LOG — Hull hit! Hull ${Math.max(0, ship.hull)} left`);
-        burst(world, ship.x, ship.y, '#ff5d5d', 12);
+        state.hull -= 1;
+        addLog(state, `Collision — HULL ${Math.max(0, state.hull)}.`);
+        if (state.hull <= 0) {
+          state.status = 'lost';
+          state.reason = 'HULL BREACH';
+          addLog(state, `HULL BREACH — final score ${finalScore(state)}.`);
+          return;
+        }
       }
-      a.cracked = true;
-      if (a.big) {
-        splitAsteroid(world, a);
-        // The big one is spent: it does not stay in the list.
-        continue;
+      state.invulnUntil = state.time + COLLISION_GRACE;
+      burst(state, ship.x, ship.y, '#FF7A1A', 18);
+      // Bounce the ship away from the rock.
+      const d = Math.max(1, dist(ship.x, ship.y, a.x, a.y));
+      const nx = (ship.x - a.x) / d, ny = (ship.y - a.y) / d;
+      ship.vx = nx * 220; ship.vy = ny * 220;
+      // A large rock splits into 3 small ones, flying apart from the ship.
+      if (a.large) {
+        state.asteroids.splice(i, 1);
+        for (let k = 0; k < 3; k++) {
+          const ang = Math.atan2(ship.y - a.y, ship.x - a.x) + (k - 1) * 0.9;
+          state.asteroids.push({
+            x: a.x + Math.cos(ang) * 30, y: a.y + Math.sin(ang) * 30,
+            vx: Math.cos(ang) * 55, vy: Math.sin(ang) * 55,
+            r: 16, large: false, rot: 0, vr: 0.5, sides: 6,
+          });
+        }
       }
-      if (ship.hull <= 0) {
-        world.state = 'lost';
-        world.loseReason = 'hull';
-        addLog(world, 'LOG — Hull gone. The drift ends here.');
-      }
     }
-    keep.push(a);
-  }
-  world.sector.asteroids = keep;
-}
-
-// One fixed step. `input` is { thrustX, thrustY, scan, land, mouseX, mouseY,
-// routePlanetId } — edge-triggered scan/land are consumed here, once.
-export function stepWorld(world, input, dt) {
-  if (world.state !== 'playing') return;
-  const ship = world.ship;
-  world.time += dt;
-
-  // Docked: the collect animation runs, thrust is paused, then the site pays out.
-  if (ship.docked) {
-    ship.docked.t += dt;
-    if (ship.docked.t >= COLLECT_TIME) {
-      const site = ship.docked.site;
-      ship.docked = null;
-      collectSite(world, site);
-    }
-    return;
-  }
-
-  // Thrust: 8 directions in screen space; the nose follows the mouse.
-  const mag = Math.hypot(input.thrustX, input.thrustY);
-  ship.thrusting = mag > 0.1 && ship.fuel > 0;
-  if (ship.thrusting) {
-    const nx = input.thrustX / (mag || 1);
-    const ny = input.thrustY / (mag || 1);
-    ship.vx += nx * THRUST_ACCEL * dt;
-    ship.vy += ny * THRUST_ACCEL * dt;
-    ship.fuel = Math.max(0, ship.fuel - THRUST_DRAIN * dt);
-  }
-  // Nose follows the mouse (world coords) when the mouse moved there.
-  if (input.mouseX !== undefined && input.mouseY !== undefined) {
-    const want = Math.atan2(input.mouseY - ship.y, input.mouseX - ship.x);
-    let diff = want - ship.angle;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    const maxTurn = 6.5 * dt;
-    ship.angle += Math.max(-maxTurn, Math.min(maxTurn, diff));
-  }
-
-  // Drift: velocity persists, damped so counter-thrust brakes in ~1 s.
-  const damp = Math.exp(-SHIP_DRAG * dt);
-  ship.vx *= damp;
-  ship.vy *= damp;
-  const speed = Math.hypot(ship.vx, ship.vy);
-  if (speed > SHIP_MAX_SPEED) {
-    ship.vx = (ship.vx / speed) * SHIP_MAX_SPEED;
-    ship.vy = (ship.vy / speed) * SHIP_MAX_SPEED;
-  }
-  ship.x += ship.vx * dt;
-  ship.y += ship.vy * dt;
-
-  // Sector edges are star walls: soft bounce, never out of bounds.
-  if (ship.x < 20) { ship.x = 20; ship.vx = Math.abs(ship.vx) * 0.5; }
-  if (ship.x > WORLD_W - 20) { ship.x = WORLD_W - 20; ship.vx = -Math.abs(ship.vx) * 0.5; }
-  if (ship.y < 20) { ship.y = 20; ship.vy = Math.abs(ship.vy) * 0.5; }
-  if (ship.y > WORLD_H - 20) { ship.y = WORLD_H - 20; ship.vy = -Math.abs(ship.vy) * 0.5; }
-
-  // Trail: the curved drift line behind the ship.
-  ship.trail.push({ x: ship.x, y: ship.y });
-  if (ship.trail.length > 26) ship.trail.shift();
-
-  // Scan and land are edge-triggered: one press, one action.
-  if (input.scan) doScan(world);
-  if (input.land) {
-    const site = nearestCollectableSite(world);
-    if (site) {
-      ship.docked = { site, t: 0 };
-      ship.vx = 0;
-      ship.vy = 0;
-      addLog(world, `LOG — Landed — collecting...`);
-    }
-  }
-  if (input.routePlanetId) {
-    world.routeTarget = input.routePlanetId;
-  }
-
-  // Asteroids drift, spin, wrap at the sector edge.
-  for (const a of world.sector.asteroids) {
-    a.x += a.vx * dt;
-    a.y += a.vy * dt;
-    a.angle += a.spin * dt;
-    if (a.x < -40) a.x = WORLD_W + 40;
-    if (a.x > WORLD_W + 40) a.x = -40;
-    if (a.y < -40) a.y = WORLD_H + 40;
-    if (a.y > WORLD_H + 40) a.y = -40;
-  }
-
-  collideAsteroids(world);
-
-  // Scan cooldown ticks down; the wave and particles age out.
-  if (world.scanCooldown > 0) world.scanCooldown -= dt;
-  if (world.scanWave) {
-    world.scanWave.age += dt;
-    if (world.scanWave.age > 0.9) world.scanWave = null;
-  }
-  world.particles = world.particles.filter((p) => {
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.life -= dt;
-    return p.life > 0;
-  });
-
-  // Stranded: fuel 0 away from any planet surface is game over.
-  if (ship.fuel <= 0 && !ship.docked) {
-    const nearPlanet = world.sector.planets.some(
-      (p) => !p.hidden && dist(ship.x, ship.y, p.x, p.y) <= p.r + 60,
-    );
-    if (!nearPlanet) {
-      world.state = 'lost';
-      world.loseReason = 'stranded';
-      addLog(world, 'LOG — Fuel empty, adrift. Game over.');
-    }
-  }
-
-  // Win: every planet revealed and every site scanned.
-  const allRevealed = world.sector.planets.every((p) => !p.hidden);
-  const allScanned = world.sector.planets.every((p) => p.sites.every((s) => s.revealed));
-  if (allRevealed && allScanned) {
-    world.state = 'won';
-    addLog(world, 'LOG — SECTOR CHARTED. Every world mapped.');
   }
 }
 
-// Deterministic autopilot used by tests (and Darul's duel): thrust toward
-// the nearest unrevealed site, scan in range, land when close. No input
-// device needed, no randomness: the same seed plays the same game.
-export function autopilotInput(world) {
-  const ship = world.ship;
-  let target = null;
-  let bestD = Infinity;
-  for (const p of world.sector.planets) {
+export function stepWorld(state, input, dt = 1 / 60) {
+  if (state.status !== 'playing') return state;
+  state.time += dt;
+  const ship = state.ship;
+  const tx = input.tx || 0, ty = input.ty || 0;
+  const thrusting = (tx !== 0 || ty !== 0) && state.fuel > 0;
+  ship.thrusting = thrusting;
+  if (thrusting) {
+    const len = Math.hypot(tx, ty) || 1;
+    ship.vx += (tx / len) * SHIP_ACCEL * dt;
+    ship.vy += (ty / len) * SHIP_ACCEL * dt;
+    state.fuel = Math.max(0, state.fuel - THRUST_DRAIN * dt);
+    ship.angle = Math.atan2(ty, tx);
+  }
+  const drag = Math.max(0, 1 - SHIP_DRAG * dt);
+  ship.vx *= drag; ship.vy *= drag;
+  const sp = Math.hypot(ship.vx, ship.vy);
+  if (sp > SHIP_MAX_SPEED) { ship.vx = (ship.vx / sp) * SHIP_MAX_SPEED; ship.vy = (ship.vy / sp) * SHIP_MAX_SPEED; }
+  ship.x = Math.max(40, Math.min(SECTOR_W - 40, ship.x + ship.vx * dt));
+  ship.y = Math.max(40, Math.min(SECTOR_H - 40, ship.y + ship.vy * dt));
+  if (Math.hypot(ship.vx, ship.vy) > 20) ship.angle = Math.atan2(ship.vy, ship.vx);
+  // Drift trail (render only).
+  state.trail.push({ x: ship.x, y: ship.y });
+  if (state.trail.length > 26) state.trail.shift();
+  // Scan wave + particles age.
+  if (state.scanWave) {
+    state.scanWave.t += dt;
+    if (state.scanWave.t > 1.2) state.scanWave = null;
+  }
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.life <= 0) state.particles.splice(i, 1);
+  }
+  if (input.scan) scanWorld(state);
+  if (input.land) landWorld(state);
+  // Asteroids drift, wrap at the sector edge.
+  for (const a of state.asteroids) {
+    a.x += a.vx * dt; a.y += a.vy * dt; a.rot += a.vr * dt;
+    if (a.x < -60) a.x = SECTOR_W + 60; if (a.x > SECTOR_W + 60) a.x = -60;
+    if (a.y < -60) a.y = SECTOR_H + 60; if (a.y > SECTOR_H + 60) a.y = -60;
+  }
+  collideAsteroids(state);
+  // Emberfall shows itself once the ship flies far enough, even without the compass.
+  const ember = state.planets.find((p) => p.id === 'emberfall');
+  if (ember && ember.hidden && dist(ship.x, ship.y, ember.x, ember.y) < 700) {
+    ember.hidden = false;
+    addLog(state, 'New contact: Emberfall, 34 fuel →');
+  }
+  // Stranded: out of fuel and nowhere to land.
+  if (state.fuel <= 0) {
+    const near = state.planets.some((p) => !p.hidden && dist(ship.x, ship.y, p.x, p.y) < p.r + PLANET_LAND_RANGE + 40);
+    if (!near) {
+      state.status = 'lost';
+      state.reason = 'STRANDED';
+      addLog(state, `STRANDED — out of fuel. Final score ${finalScore(state)}.`);
+    }
+  }
+  return state;
+}
+
+// Autopilot for tests and Darul's duels: fly to the nearest unfinished planet,
+// scan it, land on found sites, dodge rocks. Deliberately simple — the game is
+// the product, the autopilot is only a measuring stick.
+export function autopilotInput(state) {
+  const out = { tx: 0, ty: 0, scan: false, land: false };
+  if (state.status !== 'playing') return out;
+  const ship = state.ship;
+  // 1. A found, uncollected site wins over everything.
+  let target = null; let want = 'site';
+  for (const p of state.planets) {
     if (p.hidden) continue;
     for (const s of p.sites) {
-      if (s.collected) continue;
-      const d = dist(ship.x, ship.y, s.x, s.y);
-      if (d < bestD) { bestD = d; target = s; }
+      if (s.found && !s.collected) {
+        const d = dist(ship.x, ship.y, s.x, s.y);
+        if (!target || d < target.d) target = { x: s.x, y: s.y, d };
+      }
     }
   }
-  if (!target) return { thrustX: 0, thrustY: 0, scan: false, land: false, mouseX: ship.x + 1, mouseY: ship.y };
-  const dx = target.x - ship.x;
-  const dy = target.y - ship.y;
+  // 2. Else the nearest planet with sites still hidden.
+  if (!target) {
+    want = 'planet';
+    for (const p of state.planets) {
+      if (p.hidden || p.sites.every((s) => s.found)) continue;
+      const d = dist(ship.x, ship.y, p.x, p.y);
+      if (!target || d < target.d) target = { x: p.x, y: p.y, d, planet: p };
+    }
+  }
+  if (!target) return out;
+  let dx = target.x - ship.x, dy = target.y - ship.y;
   const d = Math.hypot(dx, dy) || 1;
   // Brake when close so we do not overshoot the site.
-  const want = d < 90 ? 0.25 : 1;
-  return {
-    thrustX: (dx / d) * want,
-    thrustY: (dy / d) * want,
-    scan: d < SCAN_RADIUS + 40,
-    land: d < LAND_RANGE,
-    mouseX: target.x,
-    mouseY: target.y,
-  };
+  const arrive = want === 'site' ? 90 : 140;
+  const speed = Math.hypot(ship.vx, ship.vy);
+  if (d < arrive && speed > 60) { dx = -ship.vx; dy = -ship.vy; }
+  // Dodge: push away from any rock closer than 130 px.
+  for (const a of state.asteroids) {
+    const ad = dist(ship.x, ship.y, a.x, a.y);
+    if (ad < 130 && ad > 1) {
+      dx += ((ship.x - a.x) / ad) * 260;
+      dy += ((ship.y - a.y) / ad) * 260;
+    }
+  }
+  const len = Math.hypot(dx, dy) || 1;
+  out.tx = dx / len; out.ty = dy / len;
+  if (want === 'planet' && target.planet && d < target.planet.r + SCAN_RADIUS) out.scan = true;
+  if (want === 'site' && target.d < LAND_RANGE) out.land = true;
+  return out;
 }

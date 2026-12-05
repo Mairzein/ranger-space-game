@@ -1,91 +1,65 @@
-// FARLIGHT DRIFT — boot + fixed-step loop. No title screen: the game
-// is already flying on frame one, HUD full from the first frame.
-
-import { VIEW_W, VIEW_H } from './config.js';
+// FARLIGHT DRIFT E2 — main loop: fixed-step simulation, camera follows the
+// ship, `?shot=` renders one staged frame (used by the screenshot pipeline).
+// No title screen: the game is already flying on frame one.
+import { SEED, VIEW_H, VIEW_W } from './config.js';
 import { createWorld, stepWorld } from './world.js';
-import { createInput } from './input.js';
-import { drawGame, computeCamera } from './render.js';
-import { applyShot } from './shots.js';
+import { createInput, consumeEdges } from './input.js';
+import { draw } from './render.js';
+import { stageShot } from './shots.js';
+
+const params = new URLSearchParams(location.search);
+const shotName = params.get('shot');
+const seed = Number(params.get('seed') || SEED);
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
+const status = document.getElementById('status');
 
 function fitCanvas() {
-  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
-  canvas.width = VIEW_W;
-  canvas.height = VIEW_H;
-  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
-  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(canvas.clientWidth * dpr);
+  canvas.height = Math.floor(canvas.clientHeight * dpr);
 }
-fitCanvas();
 window.addEventListener('resize', fitCanvas);
+fitCanvas();
 
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const seed = Number(params.get('seed') || '20261204');
-
-let world = createWorld(seed);
-const input = createInput(canvas);
-
-// Staged shot: ?shot=cover|scan|route|emberfall&seed=20261204 renders one
-// deterministic frame and flags readiness for the screenshot tool.
-// An unknown shot name falls back to the cover instead of a blank page.
+let state;
+let camera = { x: 0, y: 0 };
 if (shotName) {
-  try {
-    applyShot(world, shotName);
-  } catch (err) {
-    console.error(`unknown shot "${shotName}", falling back to cover:`, err);
-    world = createWorld(seed);
-    applyShot(world, 'cover');
-  }
-  const camera = computeCamera(world);
-  drawGame(ctx, world, camera);
+  state = stageShot(shotName, seed);
+  camera = { x: state.ship.x - VIEW_W / 2, y: state.ship.y - VIEW_H / 2 };
+  draw(ctx, state, { camera, title: shotName === 'cover' });
+  if (status) status.textContent = `FARLIGHT DRIFT — staged shot ${shotName}.`;
   window.__shotReady = true;
 } else {
-  const STEP = 1 / 60;
-  let acc = 0;
+  state = createWorld(seed);
+  const input = createInput(canvas);
   let last = performance.now();
-  let camera = computeCamera(world);
-
+  let acc = 0;
+  const DT = 1 / 60;
   function frame(now) {
     requestAnimationFrame(frame);
-    let dt = (now - last) / 1000;
+    acc += Math.min(0.1, (now - last) / 1000);
     last = now;
-    if (dt > 0.25) dt = 0.25; // tab-away clamp: no spiral of death
-    acc += dt;
-    while (acc >= STEP) {
-      const frameInput = input.read(camera, VIEW_W, VIEW_H);
-      // Left-click on a planet sets the route marker (hit-test here, where
-      // the planets live — input.js only records the click point).
-      if (frameInput.click) {
-        for (const p of world.sector.planets) {
-          if (p.hidden) continue;
-          if (Math.hypot(frameInput.click.x - p.x, frameInput.click.y - p.y) <= p.r + 24) {
-            frameInput.routePlanetId = p.id;
-            break;
-          }
-        }
+    while (acc >= DT) {
+      acc -= DT;
+      stepWorld(state, consumeEdges(input), DT);
+      if (state.status !== 'playing') {
+        // FLY AGAIN: Space or Enter restarts from the end panel.
+        if (input.keys.has('space') || input.land) { state = createWorld(seed); }
       }
-      stepWorld(world, frameInput, STEP);
-      acc -= STEP;
     }
-    camera = computeCamera(world);
-    drawGame(ctx, world, camera);
+    // Camera follows the ship, clamped to the sector.
+    const tx = Math.max(0, Math.min(3000 - VIEW_W, state.ship.x - VIEW_W / 2));
+    const ty = Math.max(0, Math.min(1800 - VIEW_H, state.ship.y - VIEW_H / 2));
+    camera.x += (tx - camera.x) * 0.12;
+    camera.y += (ty - camera.y) * 0.12;
+    draw(ctx, state, { camera, title: false });
+    if (status) {
+      status.textContent = state.status === 'playing'
+        ? `Fuel ${Math.round(state.fuel)}, ore ${state.ore}, artifacts ${state.artifacts.length}, hull ${state.hull}.`
+        : `${state.reason}. Press Space to fly again.`;
+    }
   }
-
-  // FLY AGAIN: click the end-screen button, or press Enter.
-  canvas.addEventListener('click', (e) => {
-    if (world.state === 'playing') return;
-    const rect = canvas.getBoundingClientRect();
-    const x = (e.clientX - rect.left) * (VIEW_W / rect.width);
-    const y = (e.clientY - rect.top) * (VIEW_H / rect.height);
-    if (x >= VIEW_W / 2 - 130 && x <= VIEW_W / 2 + 130 && y >= 440 && y <= 496) {
-      world = createWorld(seed);
-    }
-  });
-  window.addEventListener('keydown', (e) => {
-    if (e.code === 'Enter' && world.state !== 'playing') world = createWorld(seed);
-  });
-
   requestAnimationFrame(frame);
 }
