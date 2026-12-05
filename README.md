@@ -1,7 +1,9 @@
-# FARLIGHT DRIFT — Best Space Exploration Game (RANGER.CO)
+# FARLIGHT DRIFT — Entry 2 (IDENTITAS)
 
-[![make.fun · best-space-exploration-game-20261204-1200](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
-[![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/Mairzein/ranger-space-game/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
-[![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/Mairzein/ranger-space-game/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
+![make.fun](https://make.fun/badge/best-space-exploration-game-20261204-1200.svg)
+![Rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/Mairzein/ranger-space-game/rank.svg)
+![Reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/Mairzein/ranger-space-game/reward.svg)
 
-FARLIGHT DRIFT: explore a star chart, scan worlds, manage fuel, and collect named artifacts (Sun Compass, Star Chart). Run `node main.ts` — it plays the game headlessly and writes the dossier into `output/`.
+Entry 2 for the [$175 best space exploration game bounty](https://make.fun/bounty/best-space-exploration-game-20261204-1200) — FARLIGHT DRIFT, now unmistakable: EMBER ATLAS palette, a labelled-cost decision in every frame, clean text, and a visible title. Built by RANGER.CO Divisi Game (Khamdihi) in a clean in-window session.
+
+Run it: open `game/index.html`, or `node serve.ts` and play. The program (`main.ts`) renders the dossier screenshots from `game/` and writes them to `screenshots/`.
